@@ -1,0 +1,141 @@
+diff --git a/build/soong/ui/build/rbe.go b/build/soong/ui/build/rbe.go
+index 3e4462c..5d2e45d 100644
+--- a/build/soong/ui/build/rbe.go
++++ b/build/soong/ui/build/rbe.go
+@@ -113,17 +113,31 @@ func setSisoCredentialHelper(ctx Context, config Config) error {
+ 	if config.ninjaCommand != NINJA_SISO {
+ 		return nil
+ 	}
++	if helper, ok := config.environ.Get("SISO_CREDENTIAL_HELPER"); ok && helper != "" {
++		return nil
++	}
+ 
+ 	// Set SISO_CREDENTIAL_HELPER here, since the logic is common to all of the RBE daemons.
+ 	authType, _ := config.rbeAuth()
+-	switch authType {
+-	case "RBE_credentials_helper":
++	if authType == "RBE_credentials_helper" {
+ 		helper, err := createSisoCredsHelper(ctx, config)
+ 		if err != nil {
+ 			return fmt.Errorf("failed to create credential helper script: %w", err)
+ 		}
+ 		config.SetNeedCredentialsHelper(true)
+ 		config.environ.Set("SISO_CREDENTIAL_HELPER", helper)
++		return nil
++	}
++	if headers := parseRBERemoteHeaders(config); len(headers) > 0 {
++		helper, err := createSisoRemoteHeadersHelper(ctx, config, headers)
++		if err != nil {
++			return fmt.Errorf("failed to create remote headers credential helper script: %w", err)
++		}
++		ctx.Verbosef("Using RBE remote headers credential helper for siso\n")
++		config.environ.Set("SISO_CREDENTIAL_HELPER", helper)
++		return nil
++	}
++	switch authType {
+ 	case "RBE_use_google_prod_creds":
+ 		ctx.Verbosef("Using google prod credentials\n")
+ 	default:
+@@ -369,6 +383,58 @@ func createSisoCredsHelper(ctx Context, config Config) (string, error) {
+ 	return sisoCredsHelperPath, err
+ }
+ 
++func parseRBERemoteHeaders(config Config) map[string][]string {
++	var raw string
++	for _, f := range []string{"RBE_remote_headers", "FLAG_remote_headers"} {
++		if v, ok := config.environ.Get(f); ok && strings.TrimSpace(v) != "" {
++			raw = v
++			break
++		}
++	}
++	if raw == "" {
++		return nil
++	}
++	headers := make(map[string][]string)
++	for _, entry := range strings.Split(raw, ",") {
++		entry = strings.TrimSpace(entry)
++		if entry == "" {
++			continue
++		}
++		key, val, ok := strings.Cut(entry, "=")
++		key = strings.TrimSpace(key)
++		if !ok || key == "" {
++			continue
++		}
++		headers[key] = append(headers[key], val)
++	}
++	if len(headers) == 0 {
++		return nil
++	}
++	return headers
++}
++
++// Create a Bazel-compatible credential helper script that emits headers from RBE_remote_headers.
++func createSisoRemoteHeadersHelper(ctx Context, config Config, headers map[string][]string) (string, error) {
++	payload, err := json.Marshal(struct {
++		Headers map[string][]string `json:"headers"`
++	}{
++		Headers: headers,
++	})
++	if err != nil {
++		return "", err
++	}
++	cacheDir := config.rbeCacheDir()
++	if err := os.MkdirAll(cacheDir, 0755); err != nil {
++		return "", err
++	}
++	helperPath := filepath.Join(cacheDir, "soong-remote-headers-helper")
++	script := fmt.Sprintf("#!/bin/sh\ncat >/dev/null\ncat <<'SOONG_REMOTE_HEADERS_EOF'\n%s\nSOONG_REMOTE_HEADERS_EOF\n", payload)
++	if err := os.WriteFile(helperPath, []byte(script), 0755); err != nil {
++		return "", err
++	}
++	return helperPath, nil
++}
++
+ func startRBEproxy(ctx Context, config Config, rbeProxyAddr *paths.SocketAddr) *daemon {
+ 	if rbeProxyAddr != nil {
+ 		config.environ.Set("RBE_PROXY_ADDR", "unix://"+rbeProxyAddr.Name)
+diff --git a/build/soong/ui/build/rbe_test.go b/build/soong/ui/build/rbe_test.go
+index 34bf338..b7d97d3 100644
+--- a/build/soong/ui/build/rbe_test.go
++++ b/build/soong/ui/build/rbe_test.go
+@@ -141,3 +141,39 @@ func TestReproxyShutdownErrors(t *testing.T) {
+ }
+ 
+ var rbeBootstrapProgram = fmt.Sprintf("#!/bin/bash\nif [ \"$1\" = \"-shutdown\" ]; then echo 1 > $RBE_output_dir/%s; fi\n", rbeMetricsPBFilename)
++
++func TestSetSisoCredentialHelperRemoteHeaders(t *testing.T) {
++	ctx := testContext()
++	tmpDir := t.TempDir()
++
++	env := &Environment{}
++	env.Set("OUT_DIR", tmpDir)
++	env.Set("RBE_cache_dir", tmpDir)
++	env.Set("RBE_use_application_default_credentials", "true")
++	env.Set("RBE_remote_headers", "x-buildbuddy-api-key=test-key=123, x-extra=val")
++
++	config := Config{&configImpl{
++		environ:      env,
++		ninjaCommand: NINJA_SISO,
++	}}
++
++	if err := setSisoCredentialHelper(ctx, config); err != nil {
++		t.Fatalf("setSisoCredentialHelper failed: %v", err)
++	}
++
++	helperPath, ok := env.Get("SISO_CREDENTIAL_HELPER")
++	if !ok || helperPath == "" || helperPath == "google-application-default" {
++		t.Fatalf("unexpected SISO_CREDENTIAL_HELPER=%q (ok=%v)", helperPath, ok)
++	}
++
++	cmd := Command(ctx, config, nil, "test-helper", helperPath, "get")
++	cmd.Stdin = strings.NewReader(`{"uri":"https://remote.buildbuddy.io"}`)
++	out, err := cmd.CombinedOutput()
++	if err != nil {
++		t.Fatalf("helper failed: %v\n%s", err, out)
++	}
++	want := `{"headers":{"x-buildbuddy-api-key":["test-key=123"],"x-extra":["val"]}}`
++	if strings.TrimSpace(string(out)) != want {
++		t.Errorf("helper output = %q, want %q", strings.TrimSpace(string(out)), want)
++	}
++}
