@@ -31,10 +31,16 @@ patch -p1 < tutorial/patches/android-rbe-buildbuddyfix-defaults.patch
 patch -p1 < tutorial/patches/android-siso-remote-headers.patch
 ```
 
-5. Disable `USE_CCACHE` when building with RBE (otherwise `build/soong/cc/builder.go` disables remote execution for C/C++ compiles):
+5. (Android 17+ / Siso + BuildBuddy) Retry missing-input `FailedPrecondition` (`Digest ... not found`) once and rewrite persistent missing-input errors to `NotFound` for local fallback, and map `java16` pool to `default` when remote headers are used:
+
+```bash
+patch -p1 < tutorial/patches/android-siso-buildbuddy-guard.patch
+```
+
+6. Disable `USE_CCACHE` when building with RBE (otherwise `build/soong/cc/builder.go` disables remote execution for C/C++ compiles):
 
 ```bash
 unset USE_CCACHE
 ```
 
-6. Start your build :D
+7. Start your build :D

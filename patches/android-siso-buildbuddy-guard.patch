@@ -1,0 +1,924 @@
+diff --git a/build/soong/siso_config/main.star b/build/soong/siso_config/main.star
+index 96cb379..073cb26 100644
+--- a/build/soong/siso_config/main.star
++++ b/build/soong/siso_config/main.star
+@@ -61,7 +61,7 @@ def __generate(ctx, vars, dir_modules):
+             "java16": {
+                 "OSFamily": "Linux",
+                 "container-image": vars.RBE_container_image,
+-                "Pool": "java16",
++                "Pool": getattr(vars, "RBE_java_pool", "java16") or "java16",
+             },
+         }
+ 
+diff --git a/build/soong/ui/build/Android.bp b/build/soong/ui/build/Android.bp
+index 4981c98..0bf99d1 100644
+--- a/build/soong/ui/build/Android.bp
++++ b/build/soong/ui/build/Android.bp
+@@ -73,6 +73,7 @@ bootstrap_go_package {
+         "path.go",
+         "proc_sync.go",
+         "rbe.go",
++        "rbe_guard.go",
+         "sandbox_config.go",
+         "soong.go",
+         "test_build.go",
+diff --git a/build/soong/ui/build/config.go b/build/soong/ui/build/config.go
+index caac8e9..956e57b 100644
+--- a/build/soong/ui/build/config.go
++++ b/build/soong/ui/build/config.go
+@@ -839,6 +839,13 @@ func (config *configImpl) updateSisoConfigVars(makeVars map[string]string) {
+ 	if config.ActionSandboxingType() == "nsjail" {
+ 		config.SisoStringVars["nsjail_path"] = config.PrebuiltBuildTool("nsjail")
+ 	}
++	javaPool := "java16"
++	if v, ok := config.environ.Get("RBE_JAVA_POOL"); ok && strings.TrimSpace(v) != "" {
++		javaPool = strings.TrimSpace(v)
++	} else if len(parseRBERemoteHeaders(Config{config})) > 0 {
++		javaPool = "default"
++	}
++	config.SisoStringVars["RBE_java_pool"] = javaPool
+ 	config.SisoBoolVars = map[string]bool{
+ 		"use_rbe":      config.UseRBE(),
+ 		"use_reclient": config.UseRewrapper(),
+diff --git a/build/soong/ui/build/rbe.go b/build/soong/ui/build/rbe.go
+index 5d2e45d..8972226 100644
+--- a/build/soong/ui/build/rbe.go
++++ b/build/soong/ui/build/rbe.go
+@@ -441,15 +441,28 @@ func startRBEproxy(ctx Context, config Config, rbeProxyAddr *paths.SocketAddr) *
+ 	}
+ 
+ 	var cmd *Cmd
++	var guardProxy *rbeGuardProxy
++	var upstreamAddr *paths.SocketAddr
++	useGuard := rbeProxyAddr != nil && len(parseRBERemoteHeaders(config)) > 0 && !config.Environment().IsFalse("SOONG_RBE_GUARD")
+ 
+ 	startProxy := func() error {
+ 		ctx.Status.Status("Starting rbe...")
+ 
+ 		executable := config.SisoBin()
+ 
++		sisoListenAddr := rbeProxyAddr.Name
++		if useGuard {
++			rawAddr, err := getRBEproxySocketAt(config, "rbeproxy_raw.socket")
++			if err != nil {
++				return err
++			}
++			upstreamAddr = rawAddr
++			sisoListenAddr = rawAddr.Name
++		}
++
+ 		args := []string{
+ 			"proxy",
+-			"--addr", fmt.Sprintf("unix://%s", rbeProxyAddr.Name),
++			"--addr", fmt.Sprintf("unix://%s", sisoListenAddr),
+ 		}
+ 		if instance, ok := config.environ.Get("RBE_instance"); ok {
+ 			args = append(args, "--reapi_instance", instance)
+@@ -473,6 +486,14 @@ func startRBEproxy(ctx Context, config Config, rbeProxyAddr *paths.SocketAddr) *
+ 			return fmt.Errorf("unable to start siso proxy\nFAILED: siso proxy failed with: %w", err)
+ 		}
+ 		cmd = c
++
++		if useGuard {
++			gp, err := startRBEGuardProxy(ctx, rbeProxyAddr.Name, upstreamAddr.Name)
++			if err != nil {
++				return fmt.Errorf("unable to start rbe guard proxy: %w", err)
++			}
++			guardProxy = gp
++		}
+ 		return nil
+ 	}
+ 
+@@ -498,10 +519,19 @@ func startRBEproxy(ctx Context, config Config, rbeProxyAddr *paths.SocketAddr) *
+ 			go func() {
+ 				defer close(done)
+ 				_ = waitForStart()
++				if guardProxy != nil {
++					guardProxy.Close()
++				}
+ 				if cmd != nil {
+ 					cmd.Kill()
+ 					cmd.Wait()
+ 				}
++				if upstreamAddr != nil {
++					if err := os.Remove(upstreamAddr.OriginalName); err != nil && !os.IsNotExist(err) {
++						ctx.Printf("failed to clean up upstream rbe proxy socket %s: %v.\n", upstreamAddr.OriginalName, err)
++					}
++					upstreamAddr.Cleanup()
++				}
+ 				if rbeProxyAddr != nil {
+ 					if err := os.Remove(rbeProxyAddr.OriginalName); err != nil && !os.IsNotExist(err) {
+ 						ctx.Printf("failed to clean up rbe proxy socket %s: %v.\n", rbeProxyAddr.OriginalName, err)
+@@ -521,7 +551,11 @@ func getRBEproxySocket(config Config) (*paths.SocketAddr, error) {
+ 		return nil, fmt.Errorf("RBE_service is not set")
+ 	}
+ 	config.environ.Set("RBE_actual_service", service)
+-	rel_socket := filepath.Join(config.OutDir(), "rbeproxy.socket")
++	return getRBEproxySocketAt(config, "rbeproxy.socket")
++}
++
++func getRBEproxySocketAt(config Config, socketName string) (*paths.SocketAddr, error) {
++	rel_socket := filepath.Join(config.OutDir(), socketName)
+ 	abs_socket, err := filepath.Abs(rel_socket)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("could not resolve %s to an absolute path: %w", rel_socket, err)
+diff --git a/build/soong/ui/build/rbe_guard.go b/build/soong/ui/build/rbe_guard.go
+new file mode 100644
+index 0000000..bb4bbc6
+--- /dev/null
++++ b/build/soong/ui/build/rbe_guard.go
+@@ -0,0 +1,542 @@
++// Copyright 2026 Google Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"strings"
++	"syscall"
++	"time"
++
++	"google.golang.org/protobuf/encoding/protowire"
++)
++
++const (
++	reapiExecutePath       = "/build.bazel.remote.execution.v2.Execution/Execute"
++	reapiWaitExecutionPath = "/build.bazel.remote.execution.v2.Execution/WaitExecution"
++
++	grpcCodeNotFound           = 5
++	grpcCodeFailedPrecondition = 9
++
++	maxBufferedExecuteReqBytes = 64 * 1024
++)
++
++// rbeGuardProxy wraps an upstream REAPI h2c unix socket (siso proxy) and
++// mitigates transient BuildBuddy CAS FailedPrecondition ("not found") errors
++// on Execution RPCs by retrying Execute once and rewriting persistent
++// missing-input FailedPrecondition statuses to NotFound so Siso can fall back
++// to local execution instead of aborting the build.
++type rbeGuardProxy struct {
++	ctx        Context
++	client     *http.Client
++	transport  *http.Transport
++	server     *http.Server
++	listener   net.Listener
++	socketPath string
++}
++
++func startRBEGuardProxy(ctx Context, listenSocketPath, upstreamSocketPath string) (*rbeGuardProxy, error) {
++	if err := os.Remove(listenSocketPath); err != nil && !os.IsNotExist(err) {
++		return nil, fmt.Errorf("failed to remove existing rbe guard socket %s: %w", listenSocketPath, err)
++	}
++	ln, err := net.Listen("unix", listenSocketPath)
++	if err != nil {
++		return nil, fmt.Errorf("failed to listen on rbe guard socket %s: %w", listenSocketPath, err)
++	}
++
++	var protos http.Protocols
++	protos.SetUnencryptedHTTP2(true)
++
++	tr := &http.Transport{
++		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
++			return dialUnixWithWait(dialCtx, upstreamSocketPath, 10*time.Second)
++		},
++		Protocols: &protos,
++		HTTP2: &http.HTTP2Config{
++			MaxConcurrentStreams: 1000,
++		},
++	}
++
++	g := &rbeGuardProxy{
++		ctx:        ctx,
++		client:     &http.Client{Transport: tr},
++		transport:  tr,
++		listener:   ln,
++		socketPath: listenSocketPath,
++	}
++	g.server = &http.Server{
++		Handler:   g,
++		Protocols: &protos,
++		HTTP2: &http.HTTP2Config{
++			MaxConcurrentStreams: 1000,
++		},
++	}
++
++	go func() {
++		if err := g.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
++			ctx.Printf("rbe guard proxy serve error: %v\n", err)
++		}
++	}()
++
++	return g, nil
++}
++
++func (g *rbeGuardProxy) Close() {
++	if g == nil {
++		return
++	}
++	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	_ = g.server.Shutdown(shutdownCtx)
++	g.transport.CloseIdleConnections()
++	_ = g.listener.Close()
++	if g.socketPath != "" {
++		_ = os.Remove(g.socketPath)
++	}
++}
++
++func dialUnixWithWait(ctx context.Context, socketPath string, maxWait time.Duration) (net.Conn, error) {
++	deadline := time.Now().Add(maxWait)
++	var d net.Dialer
++	for {
++		conn, err := d.DialContext(ctx, "unix", socketPath)
++		if err == nil {
++			return conn, nil
++		}
++		if ctx.Err() != nil || time.Now().After(deadline) {
++			return nil, err
++		}
++		if !isTransientSocketDialErr(err) {
++			return nil, err
++		}
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-time.After(25 * time.Millisecond):
++		}
++	}
++}
++
++func isTransientSocketDialErr(err error) bool {
++	return os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
++}
++
++func (g *rbeGuardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	switch r.URL.Path {
++	case reapiExecutePath:
++		g.serveExecute(w, r)
++	case reapiWaitExecutionPath:
++		g.serveOperationStream(w, r)
++	default:
++		g.serveTransparent(w, r)
++	}
++}
++
++func buildUpstreamRequest(ctx context.Context, r *http.Request, body io.Reader) (*http.Request, error) {
++	outReq, err := http.NewRequestWithContext(ctx, r.Method, "http://rbeproxy"+r.URL.RequestURI(), body)
++	if err != nil {
++		return nil, err
++	}
++	for k, vals := range r.Header {
++		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Content-Length") {
++			continue
++		}
++		for _, v := range vals {
++			outReq.Header.Add(k, v)
++		}
++	}
++	return outReq, nil
++}
++
++func copyHeaders(dst, src http.Header, rewriteMissing bool) {
++	for k, vals := range src {
++		for _, v := range vals {
++			dst.Add(k, v)
++		}
++	}
++	if rewriteMissing && isMissingInputGRPCStatus(dst.Get("Grpc-Status"), dst.Get("Grpc-Message")) {
++		dst.Set("Grpc-Status", "5")
++	}
++}
++
++func copyTrailers(dst, src http.Header, rewriteMissing bool) {
++	rewrite := rewriteMissing && isMissingInputGRPCStatus(src.Get("Grpc-Status"), src.Get("Grpc-Message"))
++	for k, vals := range src {
++		valList := vals
++		if rewrite && strings.EqualFold(k, "Grpc-Status") {
++			valList = []string{"5"}
++		}
++		for _, v := range valList {
++			dst.Add(http.TrailerPrefix+k, v)
++		}
++	}
++}
++
++func (g *rbeGuardProxy) serveTransparent(w http.ResponseWriter, r *http.Request) {
++	outReq, err := buildUpstreamRequest(r.Context(), r, r.Body)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadGateway)
++		return
++	}
++	resp, err := g.client.Do(outReq)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadGateway)
++		return
++	}
++	defer resp.Body.Close()
++
++	copyHeaders(w.Header(), resp.Header, false)
++	w.WriteHeader(resp.StatusCode)
++
++	rc := http.NewResponseController(w)
++	buf := make([]byte, 32*1024)
++	for {
++		n, readErr := resp.Body.Read(buf)
++		if n > 0 {
++			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
++				return
++			}
++			_ = rc.Flush()
++		}
++		if readErr != nil {
++			break
++		}
++	}
++	copyTrailers(w.Header(), resp.Trailer, false)
++}
++
++func (g *rbeGuardProxy) serveOperationStream(w http.ResponseWriter, r *http.Request) {
++	outReq, err := buildUpstreamRequest(r.Context(), r, r.Body)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadGateway)
++		return
++	}
++	resp, err := g.client.Do(outReq)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadGateway)
++		return
++	}
++	defer resp.Body.Close()
++
++	copyHeaders(w.Header(), resp.Header, true)
++	w.WriteHeader(resp.StatusCode)
++	rc := http.NewResponseController(w)
++	_, _ = forwardOperationFrames(w, rc, resp.Body, false)
++	copyTrailers(w.Header(), resp.Trailer, true)
++}
++
++func (g *rbeGuardProxy) serveExecute(w http.ResponseWriter, r *http.Request) {
++	reqBytes, overflow, err := readBoundedBody(r.Body, maxBufferedExecuteReqBytes)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadRequest)
++		return
++	}
++	if overflow {
++		// Unexpectedly large ExecuteRequest; stream without retry.
++		combined := io.MultiReader(bytes.NewReader(reqBytes), r.Body)
++		outReq, err := buildUpstreamRequest(r.Context(), r, combined)
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusBadGateway)
++			return
++		}
++		resp, err := g.client.Do(outReq)
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusBadGateway)
++			return
++		}
++		defer resp.Body.Close()
++		copyHeaders(w.Header(), resp.Header, true)
++		w.WriteHeader(resp.StatusCode)
++		rc := http.NewResponseController(w)
++		_, _ = forwardOperationFrames(w, rc, resp.Body, false)
++		copyTrailers(w.Header(), resp.Trailer, true)
++		return
++	}
++
++	rc := http.NewResponseController(w)
++	headersSent := false
++
++	for attempt := 0; attempt < 2; attempt++ {
++		canRetry := attempt == 0 && r.Context().Err() == nil
++		outReq, err := buildUpstreamRequest(r.Context(), r, bytes.NewReader(reqBytes))
++		if err != nil {
++			if !headersSent {
++				http.Error(w, err.Error(), http.StatusBadGateway)
++			}
++			return
++		}
++		resp, err := g.client.Do(outReq)
++		if err != nil {
++			if !headersSent {
++				http.Error(w, err.Error(), http.StatusBadGateway)
++			}
++			return
++		}
++
++		// Handle Trailers-Only FailedPrecondition missing-input error before sending headers.
++		if !headersSent && canRetry && isMissingInputGRPCStatus(resp.Header.Get("Grpc-Status"), resp.Header.Get("Grpc-Message")) {
++			_, _ = io.Copy(io.Discard, resp.Body)
++			resp.Body.Close()
++			if g.ctx.ContextImpl != nil {
++				g.ctx.Verbosef("rbe guard: retrying Execute after missing-input FailedPrecondition header\n")
++			}
++			continue
++		}
++
++		if !headersSent {
++			copyHeaders(w.Header(), resp.Header, true)
++			w.WriteHeader(resp.StatusCode)
++			headersSent = true
++		}
++
++		retriedMissing, copyErr := forwardOperationFrames(w, rc, resp.Body, canRetry)
++		if retriedMissing {
++			resp.Body.Close()
++			if g.ctx.ContextImpl != nil {
++				g.ctx.Verbosef("rbe guard: retrying Execute after missing-input FailedPrecondition\n")
++			}
++			continue
++		}
++		copyTrailers(w.Header(), resp.Trailer, true)
++		resp.Body.Close()
++		if copyErr != nil {
++			return
++		}
++		return
++	}
++}
++
++func readBoundedBody(r io.Reader, limit int) ([]byte, bool, error) {
++	var buf bytes.Buffer
++	limited := io.LimitReader(r, int64(limit)+1)
++	if _, err := buf.ReadFrom(limited); err != nil {
++		return nil, false, err
++	}
++	if buf.Len() > limit {
++		return buf.Bytes(), true, nil
++	}
++	return buf.Bytes(), false, nil
++}
++
++// forwardOperationFrames reads gRPC length-prefixed Operation frames from src.
++// When holdMissingForRetry is true and a Done Operation carries a missing-input
++// FailedPrecondition status, it suppresses that frame and returns (true, nil)
++// so the caller can retry Execute. Otherwise it rewrites any missing-input
++// FailedPrecondition to NotFound and writes each frame to dst.
++func forwardOperationFrames(dst io.Writer, rc *http.ResponseController, src io.Reader, holdMissingForRetry bool) (bool, error) {
++	var hdr [5]byte
++	for {
++		if _, err := io.ReadFull(src, hdr[:]); err != nil {
++			if err == io.EOF {
++				return false, nil
++			}
++			return false, err
++		}
++		msgLen := binary.BigEndian.Uint32(hdr[1:5])
++		payload := make([]byte, msgLen)
++		if _, err := io.ReadFull(src, payload); err != nil {
++			return false, err
++		}
++
++		if hdr[0] == 0 {
++			if rewritten, matched := rewriteMissingInputOperation(payload); matched {
++				if holdMissingForRetry {
++					return true, nil
++				}
++				payload = rewritten
++				binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
++			}
++		}
++
++		if _, err := dst.Write(hdr[:]); err != nil {
++			return false, err
++		}
++		if _, err := dst.Write(payload); err != nil {
++			return false, err
++		}
++		if rc != nil {
++			_ = rc.Flush()
++		}
++	}
++}
++
++func isMissingInputGRPCStatus(codeStr, msg string) bool {
++	return strings.TrimSpace(codeStr) == "9" && isMissingInputMessage(msg, false)
++}
++
++func isMissingInputMessage(msg string, hasMissingDetail bool) bool {
++	lower := strings.ToLower(msg)
++	if strings.Contains(lower, "download inputs") || strings.Contains(lower, "could not get input tree") {
++		return true
++	}
++	if strings.Contains(lower, "not found") && (hasMissingDetail || strings.Contains(lower, "digest") || strings.Contains(lower, "blob")) {
++		return true
++	}
++	return false
++}
++
++// rewriteMissingInputOperation inspects a serialized google.longrunning.Operation.
++// If done == true and error.code == FailedPrecondition (9) for a missing CAS input,
++// it rewrites error.code to NotFound (5) and returns (rewrittenBytes, true).
++func rewriteMissingInputOperation(b []byte) ([]byte, bool) {
++	var done bool
++	var errFieldBytes []byte
++	hasErrField := false
++
++	src := b
++	for len(src) > 0 {
++		num, typ, n := protowire.ConsumeTag(src)
++		if n < 0 {
++			return nil, false
++		}
++		src = src[n:]
++		valLen := protowire.ConsumeFieldValue(num, typ, src)
++		if valLen < 0 {
++			return nil, false
++		}
++		val := src[:valLen]
++		src = src[valLen:]
++
++		switch num {
++		case 3: // done (bool)
++			if typ == protowire.VarintType {
++				v, vn := protowire.ConsumeVarint(val)
++				if vn >= 0 && v != 0 {
++					done = true
++				}
++			}
++		case 4: // error (google.rpc.Status)
++			if typ == protowire.BytesType {
++				s, sn := protowire.ConsumeBytes(val)
++				if sn >= 0 {
++					errFieldBytes = s
++					hasErrField = true
++				}
++			}
++		}
++	}
++
++	if !done || !hasErrField {
++		return nil, false
++	}
++
++	rewrittenErr, changed := rewriteMissingInputStatus(errFieldBytes)
++	if !changed {
++		return nil, false
++	}
++
++	out := make([]byte, 0, len(b))
++	src = b
++	for len(src) > 0 {
++		num, typ, n := protowire.ConsumeTag(src)
++		if n < 0 {
++			return nil, false
++		}
++		tagEnd := src[n:]
++		valLen := protowire.ConsumeFieldValue(num, typ, tagEnd)
++		if valLen < 0 {
++			return nil, false
++		}
++		fieldTotal := n + valLen
++		if num == 4 && typ == protowire.BytesType {
++			out = protowire.AppendTag(out, 4, protowire.BytesType)
++			out = protowire.AppendBytes(out, rewrittenErr)
++		} else {
++			out = append(out, src[:fieldTotal]...)
++		}
++		src = src[fieldTotal:]
++	}
++	return out, true
++}
++
++func rewriteMissingInputStatus(b []byte) ([]byte, bool) {
++	var code uint64
++	var msg string
++	var hasMissingDetail bool
++
++	src := b
++	for len(src) > 0 {
++		num, typ, n := protowire.ConsumeTag(src)
++		if n < 0 {
++			return nil, false
++		}
++		src = src[n:]
++		valLen := protowire.ConsumeFieldValue(num, typ, src)
++		if valLen < 0 {
++			return nil, false
++		}
++		val := src[:valLen]
++		src = src[valLen:]
++
++		switch num {
++		case 1: // code (int32)
++			if typ == protowire.VarintType {
++				v, vn := protowire.ConsumeVarint(val)
++				if vn >= 0 {
++					code = v
++				}
++			}
++		case 2: // message (string)
++			if typ == protowire.BytesType {
++				s, sn := protowire.ConsumeString(val)
++				if sn >= 0 {
++					msg = s
++				}
++			}
++		case 3: // details (repeated google.protobuf.Any)
++			if typ == protowire.BytesType {
++				raw, rn := protowire.ConsumeBytes(val)
++				if rn >= 0 && bytes.Contains(raw, []byte("MISSING")) && bytes.Contains(raw, []byte("PreconditionFailure")) {
++					hasMissingDetail = true
++				}
++			}
++		}
++	}
++
++	if code != grpcCodeFailedPrecondition || !isMissingInputMessage(msg, hasMissingDetail) {
++		return nil, false
++	}
++
++	out := make([]byte, 0, len(b))
++	src = b
++	for len(src) > 0 {
++		num, typ, n := protowire.ConsumeTag(src)
++		if n < 0 {
++			return nil, false
++		}
++		tagEnd := src[n:]
++		valLen := protowire.ConsumeFieldValue(num, typ, tagEnd)
++		if valLen < 0 {
++			return nil, false
++		}
++		fieldTotal := n + valLen
++		if num == 1 && typ == protowire.VarintType {
++			out = protowire.AppendTag(out, 1, protowire.VarintType)
++			out = protowire.AppendVarint(out, grpcCodeNotFound)
++		} else {
++			out = append(out, src[:fieldTotal]...)
++		}
++		src = src[fieldTotal:]
++	}
++	return out, true
++}
+diff --git a/build/soong/ui/build/rbe_test.go b/build/soong/ui/build/rbe_test.go
+index b7d97d3..766bf71 100644
+--- a/build/soong/ui/build/rbe_test.go
++++ b/build/soong/ui/build/rbe_test.go
+@@ -15,12 +15,21 @@
+ package build
+ 
+ import (
++	"bytes"
++	"context"
++	"encoding/binary"
+ 	"fmt"
++	"io"
++	"net"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++	"sync/atomic"
+ 	"testing"
++
++	"google.golang.org/protobuf/encoding/protowire"
+ )
+ 
+ func TestReproxyMetrics(t *testing.T) {
+@@ -177,3 +186,224 @@ func TestSetSisoCredentialHelperRemoteHeaders(t *testing.T) {
+ 		t.Errorf("helper output = %q, want %q", strings.TrimSpace(string(out)), want)
+ 	}
+ }
++
++func makeTestOperationFrame(name string, done bool, errCode uint64, errMsg string) []byte {
++	var status []byte
++	if errCode != 0 || errMsg != "" {
++		status = protowire.AppendTag(status, 1, protowire.VarintType)
++		status = protowire.AppendVarint(status, errCode)
++		status = protowire.AppendTag(status, 2, protowire.BytesType)
++		status = protowire.AppendString(status, errMsg)
++	}
++	var op []byte
++	if name != "" {
++		op = protowire.AppendTag(op, 1, protowire.BytesType)
++		op = protowire.AppendString(op, name)
++	}
++	if done {
++		op = protowire.AppendTag(op, 3, protowire.VarintType)
++		op = protowire.AppendVarint(op, 1)
++	}
++	if len(status) > 0 {
++		op = protowire.AppendTag(op, 4, protowire.BytesType)
++		op = protowire.AppendBytes(op, status)
++	}
++	frame := make([]byte, 5+len(op))
++	frame[0] = 0
++	binary.BigEndian.PutUint32(frame[1:5], uint32(len(op)))
++	copy(frame[5:], op)
++	return frame
++}
++
++func parseTestOperationCode(t *testing.T, frame []byte) (name string, done bool, code uint64, msg string) {
++	t.Helper()
++	if len(frame) < 5 {
++		t.Fatalf("short frame len=%d", len(frame))
++	}
++	msgLen := int(binary.BigEndian.Uint32(frame[1:5]))
++	op := frame[5 : 5+msgLen]
++	for len(op) > 0 {
++		num, typ, n := protowire.ConsumeTag(op)
++		if n < 0 {
++			t.Fatalf("bad tag: %v", protowire.ParseError(n))
++		}
++		op = op[n:]
++		valLen := protowire.ConsumeFieldValue(num, typ, op)
++		val := op[:valLen]
++		op = op[valLen:]
++		switch num {
++		case 1:
++			name, _ = protowire.ConsumeString(val)
++		case 3:
++			v, _ := protowire.ConsumeVarint(val)
++			done = v != 0
++		case 4:
++			st, _ := protowire.ConsumeBytes(val)
++			for len(st) > 0 {
++				sn, styp, k := protowire.ConsumeTag(st)
++				st = st[k:]
++				svLen := protowire.ConsumeFieldValue(sn, styp, st)
++				sv := st[:svLen]
++				st = st[svLen:]
++				switch sn {
++				case 1:
++					code, _ = protowire.ConsumeVarint(sv)
++				case 2:
++					msg, _ = protowire.ConsumeString(sv)
++				}
++			}
++		}
++	}
++	return
++}
++
++func TestRewriteMissingInputOperation(t *testing.T) {
++	missingMsg := `download inputs: could not get input tree: Digest hash:"9e3c7d14" size_bytes:85 not found`
++	frame := makeTestOperationFrame("op1", true, grpcCodeFailedPrecondition, missingMsg)
++	rewritten, ok := rewriteMissingInputOperation(frame[5:])
++	if !ok {
++		t.Fatalf("expected rewrite for missing input FailedPrecondition")
++	}
++	wrapped := append([]byte{0, 0, 0, 0, 0}, rewritten...)
++	binary.BigEndian.PutUint32(wrapped[1:5], uint32(len(rewritten)))
++	name, done, code, msg := parseTestOperationCode(t, wrapped)
++	if name != "op1" || !done || code != grpcCodeNotFound || msg != missingMsg {
++		t.Fatalf("unexpected rewritten op: name=%q done=%v code=%d msg=%q", name, done, code, msg)
++	}
++
++	if _, ok := rewriteMissingInputOperation(makeTestOperationFrame("op2", false, grpcCodeFailedPrecondition, missingMsg)[5:]); ok {
++		t.Fatalf("did not expect rewrite for done=false operation")
++	}
++	if _, ok := rewriteMissingInputOperation(makeTestOperationFrame("op3", true, grpcCodeFailedPrecondition, "other precondition error")[5:]); ok {
++		t.Fatalf("did not expect rewrite for non-missing FailedPrecondition")
++	}
++}
++
++func TestRBEGuardProxy(t *testing.T) {
++	tmpDir := t.TempDir()
++	upstreamSock := filepath.Join(tmpDir, "upstream.sock")
++	listenSock := filepath.Join(tmpDir, "guard.sock")
++
++	var mode atomic.Int32
++	var executeCalls atomic.Int32
++
++	ln, err := net.Listen("unix", upstreamSock)
++	if err != nil {
++		t.Fatalf("listen upstream: %v", err)
++	}
++	defer ln.Close()
++
++	var protos http.Protocols
++	protos.SetUnencryptedHTTP2(true)
++
++	upstreamSrv := &http.Server{
++		Protocols: &protos,
++		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			switch r.URL.Path {
++			case reapiExecutePath:
++				_, _ = io.ReadAll(r.Body)
++				call := executeCalls.Add(1)
++				w.Header().Set("Content-Type", "application/grpc")
++				w.WriteHeader(http.StatusOK)
++				rc := http.NewResponseController(w)
++				if mode.Load() == 1 && call == 1 {
++					_, _ = w.Write(makeTestOperationFrame("op-retry", true, grpcCodeFailedPrecondition, `download inputs: could not get input tree: Digest hash:"abc" size_bytes:85 not found`))
++				} else if mode.Load() == 2 {
++					_, _ = w.Write(makeTestOperationFrame("op-fail", true, grpcCodeFailedPrecondition, `download inputs: could not get input tree: Digest hash:"abc" size_bytes:85 not found`))
++				} else {
++					_, _ = w.Write(makeTestOperationFrame("op-ok", true, 0, ""))
++				}
++				_ = rc.Flush()
++				w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
++			default:
++				_, _ = io.ReadAll(r.Body)
++				w.Header().Set("Content-Type", "application/grpc")
++				w.WriteHeader(http.StatusOK)
++				_, _ = w.Write([]byte("ok"))
++				w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
++				w.Header().Set(http.TrailerPrefix+"Grpc-Message", "pass")
++			}
++		}),
++	}
++	go func() { _ = upstreamSrv.Serve(ln) }()
++	defer upstreamSrv.Close()
++
++	gp, err := startRBEGuardProxy(testContext(), listenSock, upstreamSock)
++	if err != nil {
++		t.Fatalf("startRBEGuardProxy: %v", err)
++	}
++	defer gp.Close()
++
++	client := &http.Client{
++		Transport: &http.Transport{
++			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++				return (&net.Dialer{}).DialContext(ctx, "unix", listenSock)
++			},
++			Protocols: &protos,
++		},
++	}
++
++	// 1. Transparent pass-through preserves body and trailers.
++	resp, err := client.Post("http://rbe/google.bytestream.ByteStream/Read", "application/grpc", bytes.NewReader([]byte("req")))
++	if err != nil {
++		t.Fatalf("transparent post: %v", err)
++	}
++	body, _ := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if string(body) != "ok" || resp.Trailer.Get("Grpc-Status") != "0" || resp.Trailer.Get("Grpc-Message") != "pass" {
++		t.Fatalf("unexpected transparent response: body=%q trailer=%v", body, resp.Trailer)
++	}
++
++	// 2. Retry succeeds on second attempt when first attempt hits missing-input FailedPrecondition.
++	mode.Store(1)
++	executeCalls.Store(0)
++	resp, err = client.Post("http://rbe"+reapiExecutePath, "application/grpc", bytes.NewReader([]byte("exec-req")))
++	if err != nil {
++		t.Fatalf("execute retry post: %v", err)
++	}
++	body, _ = io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if executeCalls.Load() != 2 {
++		t.Fatalf("expected 2 upstream Execute attempts, got %d", executeCalls.Load())
++	}
++	name, done, code, _ := parseTestOperationCode(t, body)
++	if name != "op-ok" || !done || code != 0 {
++		t.Fatalf("expected retry success, got name=%q done=%v code=%d", name, done, code)
++	}
++
++	// 3. Persistent missing-input FailedPrecondition is rewritten to NotFound (5).
++	mode.Store(2)
++	executeCalls.Store(0)
++	resp, err = client.Post("http://rbe"+reapiExecutePath, "application/grpc", bytes.NewReader([]byte("exec-req")))
++	if err != nil {
++		t.Fatalf("execute fallback post: %v", err)
++	}
++	body, _ = io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if executeCalls.Load() != 2 {
++		t.Fatalf("expected 2 upstream Execute attempts before fallback rewrite, got %d", executeCalls.Load())
++	}
++	name, done, code, _ = parseTestOperationCode(t, body)
++	if name != "op-fail" || !done || code != grpcCodeNotFound {
++		t.Fatalf("expected NotFound (5), got name=%q done=%v code=%d", name, done, code)
++	}
++}
++
++func TestUpdateSisoConfigVarsJavaPool(t *testing.T) {
++	env := &Environment{}
++	env.Set("RBE_remote_headers", "x-buildbuddy-api-key=test")
++	cfg := &configImpl{environ: env}
++	cfg.updateSisoConfigVars(map[string]string{})
++	if got := cfg.SisoStringVars["RBE_java_pool"]; got != "default" {
++		t.Fatalf("RBE_java_pool with remote headers = %q, want %q", got, "default")
++	}
++
++	env2 := &Environment{}
++	env2.Set("RBE_remote_headers", "x-buildbuddy-api-key=test")
++	env2.Set("RBE_JAVA_POOL", "custom_pool")
++	cfg2 := &configImpl{environ: env2}
++	cfg2.updateSisoConfigVars(map[string]string{})
++	if got := cfg2.SisoStringVars["RBE_java_pool"]; got != "custom_pool" {
++		t.Fatalf("RBE_java_pool override = %q, want %q", got, "custom_pool")
++	}
++}
