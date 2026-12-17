@@ -12,10 +12,18 @@ index 96cb379..073cb26 100644
          }
  
 diff --git a/build/soong/ui/build/Android.bp b/build/soong/ui/build/Android.bp
-index 4981c98..0bf99d1 100644
+index 4981c98..b353bc2 100644
 --- a/build/soong/ui/build/Android.bp
 +++ b/build/soong/ui/build/Android.bp
-@@ -73,6 +73,7 @@ bootstrap_go_package {
+@@ -38,6 +38,7 @@ bootstrap_go_package {
+         "blueprint-pathtools",
+         "blueprint-prebuiltos",
+         "blueprint-syncmap",
++        "golang-protobuf-encoding-protowire",
+         "golang-protobuf-proto",
+         "soong-elf",
+         "soong-finder",
+@@ -73,6 +74,7 @@ bootstrap_go_package {
          "path.go",
          "proc_sync.go",
          "rbe.go",
