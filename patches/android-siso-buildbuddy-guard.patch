@@ -136,7 +136,7 @@ new file mode 100644
 index 0000000..bb4bbc6
 --- /dev/null
 +++ b/build/soong/ui/build/rbe_guard.go
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,639 @@
 +// Copyright 2026 Google Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -178,6 +178,7 @@ index 0000000..bb4bbc6
 +	grpcCodeFailedPrecondition = 9
 +
 +	maxBufferedExecuteReqBytes = 64 * 1024
++	executeRetryBackoff        = 250 * time.Millisecond
 +)
 +
 +// rbeGuardProxy wraps an upstream REAPI h2c unix socket (siso proxy) and
@@ -192,6 +193,7 @@ index 0000000..bb4bbc6
 +	server     *http.Server
 +	listener   net.Listener
 +	socketPath string
++	retryDelay time.Duration
 +}
 +
 +func startRBEGuardProxy(ctx Context, listenSocketPath, upstreamSocketPath string) (*rbeGuardProxy, error) {
@@ -222,6 +224,7 @@ index 0000000..bb4bbc6
 +		transport:  tr,
 +		listener:   ln,
 +		socketPath: listenSocketPath,
++		retryDelay: executeRetryBackoff,
 +	}
 +	g.server = &http.Server{
 +		Handler:   g,
@@ -296,8 +299,12 @@ index 0000000..bb4bbc6
 +	if err != nil {
 +		return nil, err
 +	}
++	stripCompression := r.URL.Path == reapiExecutePath || r.URL.Path == reapiWaitExecutionPath
 +	for k, vals := range r.Header {
 +		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Content-Length") {
++			continue
++		}
++		if stripCompression && strings.EqualFold(k, "Grpc-Accept-Encoding") {
 +			continue
 +		}
 +		for _, v := range vals {
@@ -439,9 +446,13 @@ index 0000000..bb4bbc6
 +			if g.ctx.ContextImpl != nil {
 +				g.ctx.Verbosef("rbe guard: retrying Execute after missing-input FailedPrecondition header\n")
 +			}
++			if !waitRetryDelay(r.Context(), g.retryDelay) {
++				return
++			}
 +			continue
 +		}
 +
++		headersSentBeforeAttempt := headersSent
 +		if !headersSent {
 +			copyHeaders(w.Header(), resp.Header, true)
 +			w.WriteHeader(resp.StatusCode)
@@ -454,7 +465,13 @@ index 0000000..bb4bbc6
 +			if g.ctx.ContextImpl != nil {
 +				g.ctx.Verbosef("rbe guard: retrying Execute after missing-input FailedPrecondition\n")
 +			}
++			if !waitRetryDelay(r.Context(), g.retryDelay) {
++				return
++			}
 +			continue
++		}
++		if headersSentBeforeAttempt && len(resp.Trailer) == 0 && resp.Header.Get("Grpc-Status") != "" {
++			copyGRPCStatusHeadersAsTrailers(w.Header(), resp.Header, true)
 +		}
 +		copyTrailers(w.Header(), resp.Trailer, true)
 +		resp.Body.Close()
@@ -462,6 +479,32 @@ index 0000000..bb4bbc6
 +			return
 +		}
 +		return
++	}
++}
++
++func waitRetryDelay(ctx context.Context, d time.Duration) bool {
++	if d <= 0 {
++		return ctx.Err() == nil
++	}
++	timer := time.NewTimer(d)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return false
++	case <-timer.C:
++		return true
++	}
++}
++
++func copyGRPCStatusHeadersAsTrailers(dst, src http.Header, rewriteMissing bool) {
++	grpcHeaders := make(http.Header)
++	for k, vals := range src {
++		if strings.HasPrefix(strings.ToLower(k), "grpc-") {
++			grpcHeaders[k] = vals
++		}
++	}
++	if len(grpcHeaders) > 0 {
++		copyTrailers(dst, grpcHeaders, rewriteMissing)
 +	}
 +}
 +
@@ -525,22 +568,24 @@ index 0000000..bb4bbc6
 +
 +func isMissingInputMessage(msg string, hasMissingDetail bool) bool {
 +	lower := strings.ToLower(msg)
-+	if strings.Contains(lower, "download inputs") || strings.Contains(lower, "could not get input tree") {
++	if strings.Contains(lower, "download inputs") || strings.Contains(lower, "could not get input tree") || strings.Contains(lower, "could not fetch inputs") {
 +		return true
 +	}
-+	if strings.Contains(lower, "not found") && (hasMissingDetail || strings.Contains(lower, "digest") || strings.Contains(lower, "blob")) {
++	if hasMissingDetail && (strings.Contains(lower, "not found") || strings.Contains(lower, "notfound") || strings.Contains(lower, "exhausted all peers") || strings.Contains(lower, "missing")) {
++		return true
++	}
++	if strings.Contains(lower, "not found") && (strings.Contains(lower, "digest") || strings.Contains(lower, "blob")) {
 +		return true
 +	}
 +	return false
 +}
 +
 +// rewriteMissingInputOperation inspects a serialized google.longrunning.Operation.
-+// If done == true and error.code == FailedPrecondition (9) for a missing CAS input,
-+// it rewrites error.code to NotFound (5) and returns (rewrittenBytes, true).
++// If done == true and either Operation.error or Operation.response (ExecuteResponse.status)
++// has code == FailedPrecondition (9) for a missing CAS input, it rewrites the status code
++// to NotFound (5) and returns (rewrittenBytes, true).
 +func rewriteMissingInputOperation(b []byte) ([]byte, bool) {
-+	var done bool
-+	var errFieldBytes []byte
-+	hasErrField := false
++	var done, hasErrField, hasRespField bool
 +
 +	src := b
 +	for len(src) > 0 {
@@ -566,44 +611,96 @@ index 0000000..bb4bbc6
 +			}
 +		case 4: // error (google.rpc.Status)
 +			if typ == protowire.BytesType {
-+				s, sn := protowire.ConsumeBytes(val)
-+				if sn >= 0 {
-+					errFieldBytes = s
-+					hasErrField = true
-+				}
++				hasErrField = true
++			}
++		case 5: // response (google.protobuf.Any)
++			if typ == protowire.BytesType {
++				hasRespField = true
 +			}
 +		}
 +	}
 +
-+	if !done || !hasErrField {
++	if !done || (!hasErrField && !hasRespField) {
 +		return nil, false
 +	}
 +
-+	rewrittenErr, changed := rewriteMissingInputStatus(errFieldBytes)
-+	if !changed {
-+		return nil, false
++	if hasErrField {
++		if out, ok := rewriteProtoBytesField(b, 4, rewriteMissingInputStatus); ok {
++			return out, true
++		}
 +	}
++	if hasRespField {
++		if out, ok := rewriteProtoBytesField(b, 5, rewriteMissingInputResponseAny); ok {
++			return out, true
++		}
++	}
++	return nil, false
++}
 +
-+	out := make([]byte, 0, len(b))
-+	src = b
++func rewriteMissingInputResponseAny(b []byte) ([]byte, bool) {
++	var typeURL string
++	src := b
 +	for len(src) > 0 {
 +		num, typ, n := protowire.ConsumeTag(src)
 +		if n < 0 {
 +			return nil, false
 +		}
-+		tagEnd := src[n:]
-+		valLen := protowire.ConsumeFieldValue(num, typ, tagEnd)
++		src = src[n:]
++		valLen := protowire.ConsumeFieldValue(num, typ, src)
++		if valLen < 0 {
++			return nil, false
++		}
++		val := src[:valLen]
++		src = src[valLen:]
++
++		if num == 1 && typ == protowire.BytesType { // google.protobuf.Any.type_url
++			if s, sn := protowire.ConsumeString(val); sn >= 0 {
++				typeURL = s
++			}
++		}
++	}
++	if typeURL != "" && !strings.HasSuffix(typeURL, "ExecuteResponse") {
++		return nil, false
++	}
++	return rewriteProtoBytesField(b, 2, rewriteMissingInputExecuteResponse)
++}
++
++func rewriteMissingInputExecuteResponse(b []byte) ([]byte, bool) {
++	return rewriteProtoBytesField(b, 3, rewriteMissingInputStatus)
++}
++
++func rewriteProtoBytesField(b []byte, targetField protowire.Number, rewriteFn func([]byte) ([]byte, bool)) ([]byte, bool) {
++	out := make([]byte, 0, len(b))
++	src := b
++	changed := false
++	for len(src) > 0 {
++		num, typ, n := protowire.ConsumeTag(src)
++		if n < 0 {
++			return nil, false
++		}
++		valLen := protowire.ConsumeFieldValue(num, typ, src[n:])
 +		if valLen < 0 {
 +			return nil, false
 +		}
 +		fieldTotal := n + valLen
-+		if num == 4 && typ == protowire.BytesType {
-+			out = protowire.AppendTag(out, 4, protowire.BytesType)
-+			out = protowire.AppendBytes(out, rewrittenErr)
-+		} else {
-+			out = append(out, src[:fieldTotal]...)
++		if num == targetField && typ == protowire.BytesType {
++			inner, vn := protowire.ConsumeBytes(src[n:fieldTotal])
++			if vn < 0 {
++				return nil, false
++			}
++			if rewritten, ok := rewriteFn(inner); ok {
++				out = protowire.AppendTag(out, targetField, protowire.BytesType)
++				out = protowire.AppendBytes(out, rewritten)
++				changed = true
++				src = src[fieldTotal:]
++				continue
++			}
 +		}
++		out = append(out, src[:fieldTotal]...)
 +		src = src[fieldTotal:]
++	}
++	if !changed {
++		return nil, false
 +	}
 +	return out, true
 +}
@@ -705,7 +802,7 @@ index b7d97d3..766bf71 100644
  )
  
  func TestReproxyMetrics(t *testing.T) {
-@@ -177,3 +186,224 @@ func TestSetSisoCredentialHelperRemoteHeaders(t *testing.T) {
+@@ -177,3 +186,334 @@ func TestSetSisoCredentialHelperRemoteHeaders(t *testing.T) {
  		t.Errorf("helper output = %q, want %q", strings.TrimSpace(string(out)), want)
  	}
  }
@@ -738,6 +835,70 @@ index b7d97d3..766bf71 100644
 +	return frame
 +}
 +
++func makeTestExecuteResponseOperationFrame(name string, done bool, errCode uint64, errMsg string, withMissingDetail bool) []byte {
++	var status []byte
++	if errCode != 0 || errMsg != "" {
++		status = protowire.AppendTag(status, 1, protowire.VarintType)
++		status = protowire.AppendVarint(status, errCode)
++		status = protowire.AppendTag(status, 2, protowire.BytesType)
++		status = protowire.AppendString(status, errMsg)
++		if withMissingDetail {
++			var detailAny []byte
++			detailAny = protowire.AppendTag(detailAny, 1, protowire.BytesType)
++			detailAny = protowire.AppendString(detailAny, "type.googleapis.com/google.rpc.PreconditionFailure")
++			detailAny = protowire.AppendTag(detailAny, 2, protowire.BytesType)
++			detailAny = protowire.AppendString(detailAny, "MISSINGblobs/746d9271/3842712")
++			status = protowire.AppendTag(status, 3, protowire.BytesType)
++			status = protowire.AppendBytes(status, detailAny)
++		}
++	}
++	var execResp []byte
++	if len(status) > 0 {
++		execResp = protowire.AppendTag(execResp, 3, protowire.BytesType)
++		execResp = protowire.AppendBytes(execResp, status)
++	}
++	var respAny []byte
++	respAny = protowire.AppendTag(respAny, 1, protowire.BytesType)
++	respAny = protowire.AppendString(respAny, "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse")
++	respAny = protowire.AppendTag(respAny, 2, protowire.BytesType)
++	respAny = protowire.AppendBytes(respAny, execResp)
++
++	var op []byte
++	if name != "" {
++		op = protowire.AppendTag(op, 1, protowire.BytesType)
++		op = protowire.AppendString(op, name)
++	}
++	if done {
++		op = protowire.AppendTag(op, 3, protowire.VarintType)
++		op = protowire.AppendVarint(op, 1)
++	}
++	op = protowire.AppendTag(op, 5, protowire.BytesType)
++	op = protowire.AppendBytes(op, respAny)
++
++	frame := make([]byte, 5+len(op))
++	frame[0] = 0
++	binary.BigEndian.PutUint32(frame[1:5], uint32(len(op)))
++	copy(frame[5:], op)
++	return frame
++}
++
++func parseStatusFields(st []byte) (code uint64, msg string) {
++	for len(st) > 0 {
++		sn, styp, k := protowire.ConsumeTag(st)
++		st = st[k:]
++		svLen := protowire.ConsumeFieldValue(sn, styp, st)
++		sv := st[:svLen]
++		st = st[svLen:]
++		switch sn {
++		case 1:
++			code, _ = protowire.ConsumeVarint(sv)
++		case 2:
++			msg, _ = protowire.ConsumeString(sv)
++		}
++	}
++	return
++}
++
 +func parseTestOperationCode(t *testing.T, frame []byte) (name string, done bool, code uint64, msg string) {
 +	t.Helper()
 +	if len(frame) < 5 {
@@ -762,17 +923,28 @@ index b7d97d3..766bf71 100644
 +			done = v != 0
 +		case 4:
 +			st, _ := protowire.ConsumeBytes(val)
-+			for len(st) > 0 {
-+				sn, styp, k := protowire.ConsumeTag(st)
-+				st = st[k:]
-+				svLen := protowire.ConsumeFieldValue(sn, styp, st)
-+				sv := st[:svLen]
-+				st = st[svLen:]
-+				switch sn {
-+				case 1:
-+					code, _ = protowire.ConsumeVarint(sv)
-+				case 2:
-+					msg, _ = protowire.ConsumeString(sv)
++			code, msg = parseStatusFields(st)
++		case 5:
++			anyBytes, _ := protowire.ConsumeBytes(val)
++			for len(anyBytes) > 0 {
++				an, atyp, ak := protowire.ConsumeTag(anyBytes)
++				anyBytes = anyBytes[ak:]
++				avLen := protowire.ConsumeFieldValue(an, atyp, anyBytes)
++				av := anyBytes[:avLen]
++				anyBytes = anyBytes[avLen:]
++				if an == 2 && atyp == protowire.BytesType {
++					execResp, _ := protowire.ConsumeBytes(av)
++					for len(execResp) > 0 {
++						en, etyp, ek := protowire.ConsumeTag(execResp)
++						execResp = execResp[ek:]
++						evLen := protowire.ConsumeFieldValue(en, etyp, execResp)
++						ev := execResp[:evLen]
++						execResp = execResp[evLen:]
++						if en == 3 && etyp == protowire.BytesType {
++							st, _ := protowire.ConsumeBytes(ev)
++							code, msg = parseStatusFields(st)
++						}
++					}
 +				}
 +			}
 +		}
@@ -794,11 +966,27 @@ index b7d97d3..766bf71 100644
 +		t.Fatalf("unexpected rewritten op: name=%q done=%v code=%d msg=%q", name, done, code, msg)
 +	}
 +
++	bbMissingMsg := `download inputs: could not fetch inputs: read 746d9271/3842712: rpc error: code = NotFound desc = Exhausted all peers attempting to GetWithMetadata "manifestKey(746d9271)".`
++	execRespFrame := makeTestExecuteResponseOperationFrame("op-exec", true, grpcCodeFailedPrecondition, bbMissingMsg, true)
++	rewrittenResp, ok := rewriteMissingInputOperation(execRespFrame[5:])
++	if !ok {
++		t.Fatalf("expected rewrite for ExecuteResponse missing input FailedPrecondition")
++	}
++	wrappedResp := append([]byte{0, 0, 0, 0, 0}, rewrittenResp...)
++	binary.BigEndian.PutUint32(wrappedResp[1:5], uint32(len(rewrittenResp)))
++	name, done, code, msg = parseTestOperationCode(t, wrappedResp)
++	if name != "op-exec" || !done || code != grpcCodeNotFound || msg != bbMissingMsg {
++		t.Fatalf("unexpected rewritten ExecuteResponse op: name=%q done=%v code=%d msg=%q", name, done, code, msg)
++	}
++
 +	if _, ok := rewriteMissingInputOperation(makeTestOperationFrame("op2", false, grpcCodeFailedPrecondition, missingMsg)[5:]); ok {
 +		t.Fatalf("did not expect rewrite for done=false operation")
 +	}
 +	if _, ok := rewriteMissingInputOperation(makeTestOperationFrame("op3", true, grpcCodeFailedPrecondition, "other precondition error")[5:]); ok {
 +		t.Fatalf("did not expect rewrite for non-missing FailedPrecondition")
++	}
++	if _, ok := rewriteMissingInputOperation(makeTestExecuteResponseOperationFrame("op4", true, grpcCodeFailedPrecondition, "other precondition error", false)[5:]); ok {
++		t.Fatalf("did not expect rewrite for non-missing ExecuteResponse FailedPrecondition")
 +	}
 +}
 +
@@ -833,6 +1021,8 @@ index b7d97d3..766bf71 100644
 +					_, _ = w.Write(makeTestOperationFrame("op-retry", true, grpcCodeFailedPrecondition, `download inputs: could not get input tree: Digest hash:"abc" size_bytes:85 not found`))
 +				} else if mode.Load() == 2 {
 +					_, _ = w.Write(makeTestOperationFrame("op-fail", true, grpcCodeFailedPrecondition, `download inputs: could not get input tree: Digest hash:"abc" size_bytes:85 not found`))
++				} else if mode.Load() == 3 {
++					_, _ = w.Write(makeTestExecuteResponseOperationFrame("op-exec-fail", true, grpcCodeFailedPrecondition, `download inputs: could not fetch inputs: read 746d9271/3842712: rpc error: code = NotFound desc = Exhausted all peers`, true))
 +				} else {
 +					_, _ = w.Write(makeTestOperationFrame("op-ok", true, 0, ""))
 +				}
@@ -909,6 +1099,23 @@ index b7d97d3..766bf71 100644
 +	name, done, code, _ = parseTestOperationCode(t, body)
 +	if name != "op-fail" || !done || code != grpcCodeNotFound {
 +		t.Fatalf("expected NotFound (5), got name=%q done=%v code=%d", name, done, code)
++	}
++
++	// 4. Persistent missing-input FailedPrecondition inside ExecuteResponse.status is rewritten to NotFound (5).
++	mode.Store(3)
++	executeCalls.Store(0)
++	resp, err = client.Post("http://rbe"+reapiExecutePath, "application/grpc", bytes.NewReader([]byte("exec-req")))
++	if err != nil {
++		t.Fatalf("execute response fallback post: %v", err)
++	}
++	body, _ = io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if executeCalls.Load() != 2 {
++		t.Fatalf("expected 2 upstream Execute attempts before ExecuteResponse fallback rewrite, got %d", executeCalls.Load())
++	}
++	name, done, code, _ = parseTestOperationCode(t, body)
++	if name != "op-exec-fail" || !done || code != grpcCodeNotFound {
++		t.Fatalf("expected ExecuteResponse NotFound (5), got name=%q done=%v code=%d", name, done, code)
 +	}
 +}
 +
